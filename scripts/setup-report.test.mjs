@@ -22,7 +22,7 @@ function makeCases() {
     const token = `tdc1_${id}_${key.toString('base64url')}`;
     const s = { ...state, id, seq: n };
     const nonce = bytes(12, n * 17);
-    cases.push({ token, nonce: nonce.toString('base64url'), write: deriveKeys(parseClaim(token).key).write, state: s, sealed: seal(s, deriveKeys(parseClaim(token).key).aes, nonce) });
+    cases.push({ claim: token, nonce: nonce.toString('base64url'), write: deriveKeys(parseClaim(token).key).write, state: s, sealed: seal(s, deriveKeys(parseClaim(token).key).aes, nonce) });
   }
   return { about: 'Written by scripts/setup-report.test.mjs (UPDATE_CASES=1): the server seals, electron/setupclaim.cjs opens.', cases };
 }
@@ -87,7 +87,7 @@ test('never fails the install: no claim, a bad relay, a relay down', async () =>
   fs.writeFileSync(env.TASKDESK_CLAIM_FILE, 'not a token');
   assert.match(await run(['init'], env), /no valid token/);
   const c = makeCases().cases[0];
-  fs.writeFileSync(env.TASKDESK_CLAIM_FILE, c.token);
+  fs.writeFileSync(env.TASKDESK_CLAIM_FILE, c.claim);
   assert.equal(await run(['init'], { ...env, TASKDESK_SETUP_RELAY: 'off' }, { fetch: () => assert.fail('off') }), '');
   assert.match(await run(['init'], { ...env, TASKDESK_SETUP_RELAY: 'http://relay.example.com' }), /https/);
   await assert.rejects(run(['step', 'code', 'done'], env, { fetch: async () => new Response('', { status: 503 }), dmi: {}, route: '' }), /503/);
@@ -96,9 +96,9 @@ test('never fails the install: no claim, a bad relay, a relay down', async () =>
   assert.equal(s1.steps.find((x) => x.id === 'code').status, 'done');
   const seen = [];
   await run(['step', 'install', 'running'], env, { fetch: async (url, init) => (seen.push({ url, init }), new Response('{"ok":true}', { status: 200 })) });
-  assert.equal(seen[0].url, `https://relay.example.com/v1/s/${parseClaim(c.token).id}`);
+  assert.equal(seen[0].url, `https://relay.example.com/v1/s/${parseClaim(c.claim).id}`);
   assert.equal(seen[0].init.headers.authorization, `Bearer ${c.write}`);
   assert.ok(JSON.parse(seen[0].init.body).seq > s1.seq);
-  assert.ok(!seen[0].init.body.includes(c.token.slice(28)), 'the key never leaves the server');
+  assert.ok(!seen[0].init.body.includes(c.claim.slice(28)), 'the key never leaves the server');
   fs.rmSync(dir, { recursive: true, force: true });
 });

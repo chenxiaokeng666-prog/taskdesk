@@ -5,7 +5,7 @@ const { cases } = require('./setupclaim.cases.json');
 
 test('the vectors the server sealed open here, with the same write secret', async () => {
   for (const v of cases) {
-    const t = c.parseToken(v.token);
+    const t = c.parseToken(v.claim);
     const keys = await c.deriveKeys(t.key);
     assert.equal(keys.write, v.write);
     assert.deepEqual(await c.open(v.sealed, keys, t.id), v.state);
@@ -16,13 +16,13 @@ test('the vectors the server sealed open here, with the same write secret', asyn
 
 test('open refuses another key, a changed byte and a state of another id', async () => {
   const [a, b] = cases;
-  const ka = await c.deriveKeys(c.parseToken(a.token).key);
-  const kb = await c.deriveKeys(c.parseToken(b.token).key);
-  await assert.rejects(c.open(a.sealed, kb, c.parseToken(a.token).id), /does not open/);
+  const ka = await c.deriveKeys(c.parseToken(a.claim).key);
+  const kb = await c.deriveKeys(c.parseToken(b.claim).key);
+  await assert.rejects(c.open(a.sealed, kb, c.parseToken(a.claim).id), /does not open/);
   const raw = c.unb64url(a.sealed);
   raw[20] ^= 1;
-  await assert.rejects(c.open(c.b64url(raw), ka, c.parseToken(a.token).id), /does not open/);
-  await assert.rejects(c.open(a.sealed, ka, c.parseToken(b.token).id), /another setup token/);
+  await assert.rejects(c.open(c.b64url(raw), ka, c.parseToken(a.claim).id), /does not open/);
+  await assert.rejects(c.open(a.sealed, ka, c.parseToken(b.claim).id), /another setup token/);
   await assert.rejects(c.open('x', ka), /unreadable/);
 });
 
