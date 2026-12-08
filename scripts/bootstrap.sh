@@ -60,7 +60,20 @@ if [ -n "${TASKDESK_CLAIM:-}" ]; then
     if grep -qxF "$claim_id" /etc/taskdesk/claim-used 2>/dev/null; then
       echo "  setup token: this server's setup with it ended already; not used again"
     else
+      # A token seen for the first time starts its 48 hours now (taskdesk-claim reads claim-created; root-only).
+      if [ "$(cat "$CLAIM" 2>/dev/null)" != "$TASKDESK_CLAIM" ] || [ ! -s /etc/taskdesk/claim-created ]; then
+        (umask 077 && printf '%s\n' "$(($(date +%s) * 1000))" >/etc/taskdesk/claim-created)
+      fi
       (umask 077 && printf '%s\n' "$TASKDESK_CLAIM" >"$CLAIM")
+      # Another relay or none (TASKDESK_SETUP_RELAY=off|https://…) for the claim timer too (taskdesk-claim.service).
+      rm -f /etc/taskdesk/claim.env
+      case "${TASKDESK_SETUP_RELAY:-}" in
+        '') ;;
+        off | https://*) if printf '%s' "$TASKDESK_SETUP_RELAY" | grep -Eqx 'off|https://[A-Za-z0-9.:/_~%-]+'; then
+            (umask 077 && printf 'TASKDESK_SETUP_RELAY=%s\n' "$TASKDESK_SETUP_RELAY" >/etc/taskdesk/claim.env)
+          else echo "  TASKDESK_SETUP_RELAY is not off or a plain https address: ignored"; unset TASKDESK_SETUP_RELAY; fi ;;
+        *) echo "  TASKDESK_SETUP_RELAY must be off or an https address: ignored"; unset TASKDESK_SETUP_RELAY ;;
+      esac
       echo "  setup token: the install reports its steps to your setup page"
     fi
   else
@@ -69,10 +82,13 @@ if [ -n "${TASKDESK_CLAIM:-}" ]; then
 fi
 unset TASKDESK_CLAIM
 SR_STEP=""
-# report ARGS...: scripts/server/setup-report.mjs, once the code and Node are here; never fails the install.
+# report ARGS...: scripts/server/setup-report.mjs (or REPORTER, a copy of the trunk's, for one last word when the
+# release has none), once the code and Node are here; never fails the install.
+REPORTER=""
 report() {
-  if [ ! -s "$CLAIM" ] || ! command -v node >/dev/null || [ ! -f "$DIR/scripts/server/setup-report.mjs" ]; then return 0; fi
-  timeout 30 node "$DIR/scripts/server/setup-report.mjs" "$@" || true
+  local r="${REPORTER:-$DIR/scripts/server/setup-report.mjs}"
+  if [ ! -s "$CLAIM" ] || ! command -v node >/dev/null || [ ! -f "$r" ]; then return 0; fi
+  timeout 30 node "$r" "$@" || true
 }
 on_exit() {
   local rc=$?
@@ -89,13 +105,19 @@ for i in 1 2 3 4 5; do
   echo "apt update failed, retry $i"; sleep 20
 done
 apt_get install -y -qq git curl ca-certificates jq >/dev/null
-# The setup report needs Node from the start (install-server.sh would install the same Node 22 later).
-if [ -s "$CLAIM" ] && ! { command -v node >/dev/null && node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)'; }; then
-  apt_get install -y -qq gnupg >/dev/null
-  install -d -m 0755 /etc/apt/keyrings
-  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
-  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" >/etc/apt/sources.list.d/nodesource.list
-  apt_get update -qq && apt_get install -y -qq nodejs >/dev/null || echo "  Node for the setup report: not installed now (install-server.sh does it; the report starts then)"
+# The setup report needs Node from the start (install-server.sh would install the same Node 22 later). Only for the
+# report, so it never fails or holds up the install: its own shell without -e/pipefail, every step time-boxed.
+node_for_report() {
+  set +e +o pipefail
+  timeout 300 apt-get -o DPkg::Lock::Timeout=120 install -y -qq gnupg >/dev/null 2>&1 || return 1
+  install -d -m 0755 /etc/apt/keyrings || return 1
+  timeout 60 curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | timeout 30 gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg || return 1
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" >/etc/apt/sources.list.d/nodesource.list || return 1
+  timeout 300 apt-get -o DPkg::Lock::Timeout=120 update -qq >/dev/null 2>&1 || return 1
+  timeout 600 apt-get -o DPkg::Lock::Timeout=120 install -y -qq nodejs >/dev/null 2>&1 || return 1
+}
+if [ -s "$CLAIM" ] && ! { command -v node >/dev/null && node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)'; } 2>/dev/null; then
+  ( node_for_report ) || echo "  Node for the setup report: not installed now (install-server.sh does it; the report starts then)"
 fi
 g() { git -c safe.directory="$DIR" -C "$DIR" "$@"; }
 if [ -d "$DIR/.git" ]; then
@@ -145,9 +167,18 @@ else
   if ! g cat-file -e "$TARGET:$FINISH" 2>/dev/null; then
     TARGET="$(g rev-parse "origin/$TRUNK")" WHAT="$TRUNK (the newest release predates $FINISH)"
   fi
-  # The same for a setup without SSH: a release from before it cannot report to the setup page.
+  # A setup without SSH on a release from before it: the channel stays as it is. The trunk's reporter (a copy, run
+  # once) tells the setup page that this release cannot report and to join over SSH; then the claim goes.
   if [ -s "$CLAIM" ] && ! g cat-file -e "$TARGET:scripts/server/setup-report.mjs" 2>/dev/null; then
-    TARGET="$(g rev-parse "origin/$TRUNK")" WHAT="$TRUNK (the newest release predates the setup without SSH)"
+    REPORTER="$(mktemp --suffix=.mjs /run/taskdesk-setup-report.XXXXXX)" || REPORTER=""
+    if [ -n "$REPORTER" ] && g show "origin/$TRUNK:scripts/server/setup-report.mjs" >"$REPORTER" 2>/dev/null; then
+      report init
+      report noreport "This release ($WHAT) cannot report its setup. The install goes on: in 10 to 15 minutes open the server over SSH (ssh root@<its IP>) and make a join code with: sudo taskdesk-join"
+    fi
+    [ -z "$REPORTER" ] || rm -f "$REPORTER"
+    rm -f "$CLAIM" /etc/taskdesk/claim-created /etc/taskdesk/claim.env
+    REPORTER=""
+    echo "  setup token: this release cannot report its setup; join over SSH after the install"
   fi
   export TASKDESK_DEPLOY_TRUNK=1
 fi
@@ -161,7 +192,7 @@ if [ -s "$CLAIM" ]; then
   if [ "${TASKDESK_IMAGE_BUILD:-0}" = 1 ] || [ "$NETWORK" != mesh ]; then
     report init
     report step code failed "A setup token works only on a new server with the Taskdesk network (not with TASKDESK_NETWORK=tailscale or a machine image). Open the server over SSH instead."
-    rm -f "$CLAIM"
+    rm -f "$CLAIM" /etc/taskdesk/claim-created /etc/taskdesk/claim.env
     echo "  setup token: not used (Taskdesk network only, no machine image)"
   else
     report init

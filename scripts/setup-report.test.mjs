@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyStep, deriveKeys, freshState, guessProvider, parseClaim, publicV4, run, scrub, seal } from './server/setup-report.mjs';
+import { applyStep, deriveKeys, freshState, guessProvider, idOf, parseClaim, publicV4, run, scrub, seal } from './server/setup-report.mjs';
 
 const CASES = new URL('../electron/setupclaim.cases.json', import.meta.url);
 const bytes = (n, from) => Buffer.from(Array.from({ length: n }, (_, i) => (from + i * 7) & 0xff));
@@ -17,8 +17,9 @@ function makeCases() {
     [1, { ...freshState('', 1_800_000_000_000), current: 'The server started.' }],
     [2, { ...freshState('', 1_800_000_000_000), server: { ip: '192.0.2.10', meshHost: '192-0-2-10.sslip.io', provider: 'aws' }, join: { code: 'taskdesk://join?control=https%3A%2F%2F192-0-2-10.sslip.io&target=taskdesk.mesh.internal%3A80&key=hskey-auth-0123456789abcdef', until: 1_800_001_800_000 }, current: 'Über alles: “quotes” ✓' }],
   ]) {
-    const id = bytes(16, n * 11).toString('base64url');
-    const token = `tdc1_${id}_${bytes(32, n * 13).toString('base64url')}`;
+    const key = bytes(32, n * 13);
+    const id = idOf(deriveKeys(key).write);
+    const token = `tdc1_${id}_${key.toString('base64url')}`;
     const s = { ...state, id, seq: n };
     const nonce = bytes(12, n * 17);
     cases.push({ token, nonce: nonce.toString('base64url'), write: deriveKeys(parseClaim(token).key).write, state: s, sealed: seal(s, deriveKeys(parseClaim(token).key).aes, nonce) });
@@ -32,12 +33,14 @@ test('the vectors in electron/setupclaim.cases.json are what the reporter seals'
   assert.equal(fs.readFileSync(CASES, 'utf8'), want);
 });
 
-test('a claim token: fixed lengths, so an _ inside base64url never confuses the split', () => {
-  const id = `${'_'.repeat(21)}A`;
-  const key = `${'-'.repeat(42)}A`;
+test('a claim token: fixed lengths (an _ inside base64url never confuses the split), the id belongs to the key', () => {
+  const key = `${'_'.repeat(42)}A`;
+  const id = idOf(deriveKeys(Buffer.from(key, 'base64url')).write);
   assert.equal(parseClaim(`tdc1_${id}_${key}\n`).id, id);
   assert.equal(parseClaim('tdc1_short_key'), null);
   assert.equal(parseClaim(`tdc2_${id}_${key}`), null);
+  // Another id with the same key (a token changed by hand, or an id someone wants to take): refused.
+  assert.equal(parseClaim(`tdc1_${'A'.repeat(22)}_${key}`), null);
 });
 
 test('provider from DMI and host name', () => {

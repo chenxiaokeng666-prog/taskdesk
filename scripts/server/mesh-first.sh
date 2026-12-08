@@ -132,6 +132,9 @@ fi
 if [ -s "$ETC/claim" ]; then
   # A setup without SSH: the same code also goes, sealed, to the person's setup page, and taskdesk-claim.timer keeps a
   # fresh one there until their first device joined (at most 48 hours). The code itself is not in the install log.
+  # The token is in the user data, which the cloud's metadata service hands to anyone on the machine who asks: from
+  # here on only root may (also with WITH_HARDEN=0; harden.sh did it already otherwise).
+  metadata_guard "$ROOT/deploy"
   setup_step join "A join code for $OWNER_ID"
   code="$("$HERE/mesh.sh" --join "$OWNER_ID" --raw)" || die "no join code (mesh.sh --join failed)"
   printf '%s' "$code" | setup_report join "$(($(date +%s) * 1000 + 30 * 60 * 1000))"

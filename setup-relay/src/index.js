@@ -2,18 +2,22 @@
 // reports its install's progress and, at the end, a join code for its first person. The person's desktop app or the
 // website's /setup page reads it here. The report is sealed on the server with a key only the person's claim token holds
 // (electron/setupclaim.cjs, scripts/server/setup-report.mjs), so the relay keeps nothing it can read:
-//   - per setup: the token's id, the hash of a write secret (derived from the key; the first PUT sets it), the newest
-//     sealed report, its sequence number and two times. Deleted 48 hours after the first report, or on DELETE.
-//   - counters for the limits, per hashed network address, deleted within two hours.
+//   - per setup: the token's id, the hash of a write secret (derived from the key), the newest sealed report, its
+//     sequence number and two times. Deleted 48 hours after the first report, or on DELETE.
+//   - per ended setup: its id and a time, 30 days (a tombstone: the id is never used again).
+//   - counters for the limits, per network address (HMAC with the Worker secret IP_SALT), deleted within two hours.
+// The id is the first 16 bytes of SHA-256(write secret), so every PUT and DELETE proves it knows the key behind the
+// id: nobody can take an id before its server does.
 // API (base /api/taskdesk-setup/v1):
-//   PUT    /s/<id> {seq, sealed}  Authorization: Bearer <write>  → {ok}; 409 {seq} when seq does not grow
+//   PUT    /s/<id> {seq, sealed}  Authorization: Bearer <write>  → {ok}; 409 {seq} when seq does not grow; 410 ended
 //   GET    /s/<id>                                               → {sealed, at}; 404 none (yet, or any more)
-//   DELETE /s/<id>                Authorization: Bearer <write>  → {ok}
+//   DELETE /s/<id>                Authorization: Bearer <write>  → {ok} (and the id's tombstone)
 // Spec, limits and deploy: setup-relay/README.md.
 
 const BASE = '/api/taskdesk-setup/v1';
 export const MAX_BODY = 16 * 1024;
 export const TTL_MS = 48 * 3600_000;
+export const TOMBSTONE_MS = 30 * 24 * 3600_000;
 export const LIMITS = { createPerHour: 20, putPerHour: 300, putPerSetupHour: 120, getPerMinute: 120 };
 const ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const WRITE_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -26,7 +30,8 @@ function corsHeaders(req, env) {
   if (!origin) return {};
   const allowed = String(env.ORIGINS || DEFAULT_ORIGINS).split(',').map((s) => s.trim()).filter(Boolean);
   if (!allowed.includes(origin)) return {};
-  return { 'access-control-allow-origin': origin, 'access-control-allow-methods': 'GET, DELETE', 'access-control-allow-headers': 'authorization', 'access-control-max-age': '86400', vary: 'origin' };
+  // Pages only read; PUT and DELETE come from the server, never from a browser.
+  return { 'access-control-allow-origin': origin, 'access-control-allow-methods': 'GET', 'access-control-max-age': '86400', vary: 'origin' };
 }
 const json = (status, body, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers } });
 
@@ -53,7 +58,20 @@ const bearer = (req) => {
   const m = /^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.get('authorization') || '');
   return m && WRITE_RE.test(m[1]) ? m[1] : null;
 };
-const ipKey = async (req) => (await sha256(req.headers.get('cf-connecting-ip') ?? 'unknown')).slice(0, 32);
+/** The id that belongs to a write secret: base64url of the first 16 bytes of its SHA-256 (setupclaim.cjs idOf). */
+export async function idOf(write) {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(write))).slice(0, 16);
+  return btoa(String.fromCharCode(...d)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** The network address as a key for the limits: an HMAC with the Worker secret IP_SALT (plain SHA-256 without it). */
+async function ipKey(req, env) {
+  const ip = req.headers.get('cf-connecting-ip') ?? 'unknown';
+  if (!env.IP_SALT) return (await sha256(ip)).slice(0, 32);
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.IP_SALT), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(ip)));
+  return [...mac.slice(0, 16)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
 
 /** Counts one event in a bucket (D1) and says whether it is over the limit. */
 async function over(db, key, limit, seconds) {
@@ -66,17 +84,27 @@ async function over(db, key, limit, seconds) {
   return (row?.n ?? 0) > limit;
 }
 
-/** Reads are frequent (a page polls every 3 s): Cloudflare's rate limiting binding, no database write per read. */
+/**
+ * Reads are frequent (a page polls every 3 s): Cloudflare's rate limiting binding, no database write per read. Without
+ * the binding (a deploy that lacks it) the same limit counts in the database.
+ */
 async function readLimited(env, ip) {
-  if (!env.READ_LIMIT?.limit) return false;
+  if (!env.READ_LIMIT?.limit) return over(env.DB, `get:${ip}`, LIMITS.getPerMinute, 60);
   const { success } = await env.READ_LIMIT.limit({ key: ip });
   return !success;
 }
 
+/** The id ended (deleted after the join, or over 48 hours): it is never used again. */
+async function isGone(env, id) {
+  const g = await env.DB.prepare('SELECT until FROM gone WHERE id = ?').bind(id).first();
+  return Boolean(g && g.until > Date.now());
+}
+const bury = (env, id, now = Date.now()) => env.DB.prepare('INSERT INTO gone (id, until) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET until = excluded.until').bind(id, now + TOMBSTONE_MS);
+
 async function row(env, id) {
   const r = await env.DB.prepare('SELECT id, write_hash, seq, sealed, created, at FROM setups WHERE id = ?').bind(id).first();
   if (r && r.created < Date.now() - TTL_MS) {
-    await env.DB.prepare('DELETE FROM setups WHERE id = ?').bind(id).run();
+    await env.DB.batch([env.DB.prepare('DELETE FROM setups WHERE id = ?').bind(id), bury(env, id)]);
     return null;
   }
   return r;
@@ -84,9 +112,11 @@ async function row(env, id) {
 
 async function put(req, env, id, cors) {
   const write = bearer(req);
-  if (!write) return json(401, { ok: false, error: 'unauthorized' }, cors);
-  const ip = await ipKey(req);
+  if (!write) return json(401, { ok: false, error: 'unauthorized' });
+  if ((await idOf(write)) !== id) return json(403, { ok: false, error: 'forbidden' });
+  const ip = await ipKey(req, env);
   if (await over(env.DB, `put:${ip}`, LIMITS.putPerHour, 3600)) return json(429, { ok: false, error: 'rate_limited' }, { 'retry-after': '600' });
+  if (await isGone(env, id)) return json(410, { ok: false, error: 'gone' });
   const text = await req.text();
   if (text.length > MAX_BODY) return json(413, { ok: false, error: 'too_large' });
   let body = null;
@@ -116,7 +146,7 @@ async function put(req, env, id, cors) {
 }
 
 async function get(req, env, id, cors) {
-  if (await readLimited(env, await ipKey(req))) return json(429, { ok: false, error: 'rate_limited' }, { 'retry-after': '60', ...cors });
+  if (await readLimited(env, await ipKey(req, env))) return json(429, { ok: false, error: 'rate_limited' }, { 'retry-after': '60', ...cors });
   const r = await row(env, id);
   if (!r) return json(404, { ok: false, error: 'not_found' }, cors);
   return json(200, { ok: true, sealed: r.sealed, at: r.at }, cors);
@@ -124,12 +154,13 @@ async function get(req, env, id, cors) {
 
 async function del(req, env, id, cors) {
   const write = bearer(req);
-  if (!write) return json(401, { ok: false, error: 'unauthorized' }, cors);
+  if (!write) return json(401, { ok: false, error: 'unauthorized' });
+  if ((await idOf(write)) !== id) return json(403, { ok: false, error: 'forbidden' });
   const r = await row(env, id);
-  if (!r) return json(200, { ok: true }, cors);
-  if (!sameHex(r.write_hash, await sha256(write))) return json(403, { ok: false, error: 'forbidden' }, cors);
-  await env.DB.prepare('DELETE FROM setups WHERE id = ?').bind(id).run();
-  return json(200, { ok: true }, cors);
+  if (r && !sameHex(r.write_hash, await sha256(write))) return json(403, { ok: false, error: 'forbidden' });
+  // The report goes, the id stays taken for 30 days (a later PUT under it gets 410).
+  await env.DB.batch([env.DB.prepare('DELETE FROM setups WHERE id = ?').bind(id), bury(env, id)]);
+  return json(200, { ok: true });
 }
 
 export default {
@@ -159,7 +190,10 @@ export default {
   async scheduled(_event, env) {
     const now = Date.now();
     await env.DB.batch([
+      // Setups over 48 hours: a tombstone each, then away.
+      env.DB.prepare('INSERT INTO gone (id, until) SELECT id, ? FROM setups WHERE created < ? ON CONFLICT(id) DO NOTHING').bind(now + TOMBSTONE_MS, now - TTL_MS),
       env.DB.prepare('DELETE FROM setups WHERE created < ?').bind(now - TTL_MS),
+      env.DB.prepare('DELETE FROM gone WHERE until < ?').bind(now),
       env.DB.prepare('DELETE FROM counts WHERE until < ?').bind(Math.floor(now / 1000)),
     ]);
   },

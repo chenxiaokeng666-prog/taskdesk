@@ -98,6 +98,7 @@ function setupPage(model) {
     $('t').textContent = v.title || ''; $('b').textContent = v.body || ''; $('b').hidden = !v.body;
     $('werr').hidden = !v.error; $('werr').textContent = v.error || '';
     $('steps').innerHTML = '';
+    $('steps').hidden = !(v.steps || []).length;
     for (const s of v.steps || []) {
       const li = document.createElement('li'); li.className = s.status;
       li.append(document.createElement('i'));
@@ -108,7 +109,7 @@ function setupPage(model) {
     const sv = v.server || {};
     $('srv').textContent = sv.ip || sv.meshHost ? 'Server ' + [sv.ip, sv.meshHost].filter(Boolean).join(' · ') + (sv.provider && sv.provider !== 'other' ? ' · ' + sv.providerName : '') : '';
     const c = v.checks || {};
-    $('fw').hidden = !(c.due || c.tcp || c.udp) || v.phase === 'joined';
+    $('fw').hidden = !(c.due || c.tcp || c.udp) || ['joined', 'gone', 'tampered', 'expired', 'noreport'].includes(v.phase);
     for (const k of ['tcp', 'udp']) { $(k).className = c[k] || ''; $(k).title = c[k] === 'ok' ? 'reachable' : c[k] === 'fail' ? 'not reachable' : 'checking'; }
     $('fix').hidden = !v.fix;
     $('fw').className = 'box' + (v.fix ? ' bad' : '');
@@ -117,6 +118,7 @@ function setupPage(model) {
     $('joinbox').hidden = !v.join;
     if (v.join) {
       $('code').textContent = v.join.code;
+      $('join').firstChild.textContent = 'Join ' + (v.join.host || 'now'); // the server it joins, by its address
       $('join').hidden = m.trusted && m.joining; $('join').disabled = !!m.joining;
       $('until').textContent = m.joining ? 'Joining…' : v.join.until ? 'valid until ' + new Date(v.join.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
     }

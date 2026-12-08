@@ -8,6 +8,7 @@
 //   setup-report.mjs info meshHost=<h> ip=<ip>  facts about the server
 //   setup-report.mjs join [until-ms]            a join code, read from stdin (never an argument: ps shows those)
 //   setup-report.mjs joined | expired           the end: a device joined, or the claim ran out
+//   setup-report.mjs noreport <text>            the end: this release cannot report (bootstrap.sh, with the trunk's copy)
 //   setup-report.mjs delete                     removes the report from the relay
 //
 // Without a claim (/etc/taskdesk/claim) it does nothing. It never fails the install: every problem (no network, the
@@ -29,19 +30,23 @@ const MAX_LOG = 30;
 
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
 
-/** The id and key of a claim token; null when the text is not one. */
+/** The AES key and the relay's write secret (HKDF-SHA256, salt "taskdesk-setup/v1", info "seal" / "write"). */
+export function deriveKeys(key) {
+  const hk = (info) => Buffer.from(crypto.hkdfSync('sha256', key, Buffer.from(AAD), Buffer.from(info), 32));
+  return { aes: hk('seal'), write: b64url(hk('write')) };
+}
+
+/** The token's id from its write secret: the first 16 bytes of SHA-256(write), base64url (the relay checks it too). */
+export const idOf = (write) => b64url(crypto.createHash('sha256').update(write, 'utf8').digest().subarray(0, 16));
+
+/** The id and key of a claim token; null when the text is not one, or its id does not belong to its key. */
 export function parseClaim(text) {
   const m = TOKEN_RE.exec(String(text || '').trim());
   if (!m) return null;
   const key = Buffer.from(m[2], 'base64url');
   if (key.length !== 32 || Buffer.from(m[1], 'base64url').length !== 16) return null;
+  if (idOf(deriveKeys(key).write) !== m[1]) return null;
   return { id: m[1], key };
-}
-
-/** The AES key and the relay's write secret (HKDF-SHA256, salt "taskdesk-setup/v1", info "seal" / "write"). */
-export function deriveKeys(key) {
-  const hk = (info) => Buffer.from(crypto.hkdfSync('sha256', key, Buffer.from(AAD), Buffer.from(info), 32));
-  return { aes: hk('seal'), write: b64url(hk('write')) };
 }
 
 /** base64url(nonce 12 + AES-256-GCM ciphertext + tag 16) of the state's JSON, AAD "taskdesk-setup/v1". */
@@ -154,6 +159,13 @@ export function applyStep(state, id, status, text = '', now = Date.now(), log = 
   return state;
 }
 
+function readText(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
 function readState(file) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -215,7 +227,12 @@ export async function run(argv, env = process.env, deps = {}) {
     return r.ok || r.status === 404 ? '' : `setup report: delete answered ${r.status}`;
   }
   let state = readState(stateFile);
-  if (!state || state.id !== claim.id) state = freshState(claim.id, now());
+  if (!state || state.id !== claim.id) {
+    state = freshState(claim.id, now());
+    // When the claim came (bootstrap.sh's claim-created, root-only), not when the first report went out.
+    const created = Number(String(readText(env.TASKDESK_CLAIM_CREATED || '/etc/taskdesk/claim-created')).trim());
+    if (created > 0 && created <= now()) state.created = created;
+  }
   switch (cmd) {
     case 'init': {
       const dmi = deps.dmi ?? readDmi();
@@ -256,6 +273,11 @@ export async function run(argv, env = process.env, deps = {}) {
       break;
     case 'expired':
       state.expired = true;
+      delete state.join;
+      break;
+    case 'noreport':
+      // A release from before this setup: one last word for the page (bootstrap.sh runs the trunk's copy for it).
+      state.noReport = scrub(rest.join(' ')).slice(0, 300) || 'This release cannot report its setup. Join over SSH: sudo taskdesk-join';
       delete state.join;
       break;
     default:

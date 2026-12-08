@@ -399,6 +399,17 @@ let lastKickstart = 0;
 const PROBE_MS = 6000;
 const LOAD_MS = 30_000;
 
+// The address of the app's own page in the main window (the start page or the setup page, both data: URLs). Only a
+// navigation from that page may start the setup actions (taskdesk-setup://…): a server's page cannot.
+// (Chromium may write a data: URL back slightly differently, so a data: page shown while the app shows its own page
+// counts too; a server's page is http(s), and pages cannot navigate the window to data: themselves.)
+let ownPage = '';
+const onOwnPage = () => {
+  if (!win || !ownPage) return false;
+  const here = win.webContents.getURL();
+  return here === ownPage || (here.startsWith('data:') && (showingOffline || setupShown));
+};
+
 function showOffline(state) {
   if (!win || setupOpen) return;
   state = { ...state, setupLabel: readSetup() ? 'Back to your server setup' : 'Set up a new server' };
@@ -407,7 +418,8 @@ function showOffline(state) {
     return;
   }
   showingOffline = true;
-  win.loadURL(connect.offlinePage(state)).catch(() => {});
+  ownPage = connect.offlinePage(state);
+  win.loadURL(ownPage).catch(() => {});
 }
 
 function scheduleRetry(reason) {
@@ -676,7 +688,8 @@ function createWindow() {
     const sa = setupPageMod.parseAction(url);
     if (sa) {
       e.preventDefault();
-      setupAction(sa);
+      if (onOwnPage()) setupAction(sa);
+      else console.log('[setup] ignored a setup action from a page that is not the app’s own');
       return;
     }
     if (url.startsWith(connect.RETRY_URL)) {
@@ -1203,23 +1216,33 @@ async function openProtocol(url) {
   }
   if (!mesh.looksLikeJoin(url)) return;
   // A link can come from anywhere (a web page, a mail): switching the app's server needs the person's own yes.
-  let name = '';
+  if (await confirmJoin(url)) void joinServer(url);
+}
+
+/**
+ * The person's yes before joining with a code that did not come from their own typing: a join link, and the join code
+ * of a server setup. It names the server by its address (the code's control host), the one thing the person can check
+ * against what they expect (`expect`: the setup's IP and its network host); every server's network name is the same.
+ * A code that does not even parse returns true: joinServer then shows why on the start page.
+ */
+async function confirmJoin(code, { expect = '' } = {}) {
+  let host = '';
   try {
-    name = mesh.serverName(mesh.parseJoin(url).target);
-  } catch (err) {
-    return void joinServer(url); // shows why on the start page
+    host = new globalThis.URL(mesh.parseJoin(code).control).host;
+  } catch {
+    return true;
   }
-  const current = MESH ? mesh.serverName(MESH.target) : server.read(SERVER_FILE) ? new globalThis.URL(URL).host : '';
+  const current = MESH ? new globalThis.URL(MESH.control || 'https://x').host : server.read(SERVER_FILE) ? new globalThis.URL(URL).host : '';
   const { response } = await dialog.showMessageBox(win, {
     type: 'question',
-    message: `Join the Taskdesk server ${name}?`,
-    detail: `This computer joins the server's Taskdesk network, and Taskdesk opens on it${current && current !== name ? ` instead of ${current}` : ''}. Only join with a code you made yourself in Settings › Taskdesk network.`,
-    buttons: ['Join', 'Cancel'],
+    message: `Join the Taskdesk server at ${host}?`,
+    detail: `${expect ? `${expect}\n\n` : ''}This computer joins that server's Taskdesk network, and Taskdesk opens on it${current && current !== host ? ` instead of ${current}` : ''}. Only join a server you set up yourself, with a code you made in Settings › Taskdesk network or a setup you started.`,
+    buttons: [`Join ${host}`, 'Cancel'],
     defaultId: 0,
     cancelId: 1,
     noLink: true,
   });
-  if (response === 0) void joinServer(url);
+  return response === 0;
 }
 
 // The local service (launchd dev.taskdesk.service) also runs the Mac agent: the link that lets a Taskdesk server use
@@ -1308,7 +1331,8 @@ function renderSetup() {
   }
   setupShown = true;
   showingOffline = false;
-  win.loadURL(setupPageMod.setupPage(setupModel)).catch(() => {});
+  ownPage = setupPageMod.setupPage(setupModel);
+  win.loadURL(ownPage).catch(() => {});
 }
 
 /** The setup page: watching `token` (or the saved one), else the start with "Make a setup token" and the paste field. */
@@ -1335,17 +1359,34 @@ function openSetup(token, { trusted = true, fresh = false, error = '' } = {}) {
       setupModel = { ...setupModel, view };
       renderSetup();
     },
+    // A token made or pasted here asks to join at once (the dialog names the server); a linked one waits for a click.
     onJoin: (code) => {
       console.log('[setup] the join code is there');
-      if (trusted) setupJoin(code);
+      if (trusted) void setupJoin(code);
+    },
+    // Joined, expired, deleted after a report, or a report that named another server: stop and forget the token here.
+    onEnd: (ended) => {
+      console.log('[setup] ended:', ended);
+      watcher = null;
+      fs.rmSync(SETUP_FILE, { force: true });
     },
   }).start();
 }
 
-function setupJoin(code) {
+async function setupJoin(code) {
   if (!setupModel || setupModel.joining) return;
+  const v = setupModel.view || {};
+  // Only the code the watcher accepted (control host = the server this setup named first), and only with a yes.
+  if (!v.join || v.join.code !== code) return;
   setupModel = { ...setupModel, joining: true };
   renderSetup();
+  const srv = v.server || {};
+  const expect = `Your setup reported this server: ${[srv.ip, srv.meshHost].filter(Boolean).join(' · ')}.`;
+  if (!(await confirmJoin(code, { expect }))) {
+    if (setupModel) setupModel = { ...setupModel, joining: false };
+    return renderSetup();
+  }
+  if (!setupModel || !setupModel.view?.join || setupModel.view.join.code !== code) return;
   watcher?.stop();
   watcher = null;
   // joinServer shows its own pages (joining, or why it failed: the start page offers the setup again).
@@ -1367,7 +1408,7 @@ function closeSetup() {
 
 function setupAction({ action, params }) {
   if (action === 'open') return openSetup(null);
-  if (action === 'new') return openSetup(setupClaim.makeToken(), { trusted: true, fresh: true });
+  if (action === 'new') return void setupClaim.makeToken().then((t) => openSetup(t, { trusted: true, fresh: true }));
   if (action === 'watch') {
     try {
       return openSetup(setupClaim.parseToken(params.get('t') || '').token, { trusted: true });

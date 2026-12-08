@@ -24,7 +24,7 @@ const req = (e, method, id, { body, write, ip = '192.0.2.1', origin } = {}) =>
     e,
   );
 
-const TOKEN = claim.makeToken();
+const TOKEN = await claim.makeToken();
 const { id: ID, key: KEY } = claim.parseToken(TOKEN);
 const KEYS = deriveKeys(Buffer.from(KEY));
 const SEALED = 'A'.repeat(64);
@@ -71,13 +71,38 @@ test('48 hours: expired rows are gone on read and by the cron', async () => {
   await req(e, 'PUT', ID, { body: { seq: 1, sealed: SEALED }, write: KEYS.write });
   e.DB.db.prepare('UPDATE setups SET created = ?').run(Date.now() - TTL_MS - 1000);
   assert.equal((await req(e, 'GET', ID)).status, 404);
-  await req(e, 'PUT', ID, { body: { seq: 2, sealed: SEALED }, write: KEYS.write });
+  // The id is buried: it never takes a report again.
+  assert.equal((await req(e, 'PUT', ID, { body: { seq: 2, sealed: SEALED }, write: KEYS.write })).status, 410);
+  const t = claim.parseToken(await claim.makeToken());
+  const w = deriveKeys(Buffer.from(t.key)).write;
+  await req(e, 'PUT', t.id, { body: { seq: 1, sealed: SEALED }, write: w });
   e.DB.db.prepare('UPDATE setups SET created = ?').run(Date.now() - TTL_MS - 1000);
   await relay.scheduled({}, e);
   assert.equal(e.DB.db.prepare('SELECT COUNT(*) AS n FROM setups').get().n, 0);
+  assert.equal((await req(e, 'PUT', t.id, { body: { seq: 2, sealed: SEALED }, write: w })).status, 410);
+  // Tombstones go after 30 days.
+  e.DB.db.prepare('UPDATE gone SET until = ?').run(Date.now() - 1);
+  await relay.scheduled({}, e);
+  assert.equal(e.DB.db.prepare('SELECT COUNT(*) AS n FROM gone').get().n, 0);
 });
 
-test('CORS: the website may read and delete, other origins get no headers', async () => {
+test('a deleted id stays deleted: a later PUT with the right secret gets 410', async () => {
+  const e = env(fakeD1());
+  await req(e, 'PUT', ID, { body: { seq: 1, sealed: SEALED }, write: KEYS.write });
+  assert.equal((await req(e, 'DELETE', ID, { write: KEYS.write })).status, 200);
+  assert.equal((await req(e, 'PUT', ID, { body: { seq: 99, sealed: SEALED }, write: KEYS.write })).status, 410);
+  assert.equal((await req(e, 'GET', ID)).status, 404);
+});
+
+test('nobody takes an id first: the id must be the hash of the write secret', async () => {
+  const e = env(fakeD1());
+  const squat = 'y'.repeat(43);
+  assert.equal((await req(e, 'PUT', ID, { body: { seq: 1, sealed: SEALED }, write: squat })).status, 403);
+  assert.equal((await req(e, 'DELETE', ID, { write: squat })).status, 403);
+  assert.equal((await req(e, 'PUT', ID, { body: { seq: 1, sealed: SEALED }, write: KEYS.write })).status, 200);
+});
+
+test('CORS: the website may only read, other origins get no headers', async () => {
   const e = env(fakeD1());
   await req(e, 'PUT', ID, { body: { seq: 1, sealed: SEALED }, write: KEYS.write });
   const ok = await req(e, 'GET', ID, { origin: 'https://taskdesk.dev' });
@@ -86,14 +111,15 @@ test('CORS: the website may read and delete, other origins get no headers', asyn
   assert.equal(bad.headers.get('access-control-allow-origin'), null);
   const pre = await relay.fetch(new Request(`${BASE}/s/${ID}`, { method: 'OPTIONS', headers: { origin: 'https://taskdesk.dev' } }), e);
   assert.equal(pre.status, 204);
-  assert.match(pre.headers.get('access-control-allow-methods'), /DELETE/);
+  assert.equal(pre.headers.get('access-control-allow-methods'), 'GET');
+  assert.equal(pre.headers.get('access-control-allow-headers'), null);
 });
 
 test('limits: new setups per address and hour, reads through the rate limiting binding', async () => {
   const e = env(fakeD1());
   let last;
   for (let i = 0; i <= LIMITS.createPerHour; i++) {
-    const t = claim.parseToken(claim.makeToken());
+    const t = claim.parseToken(await claim.makeToken());
     last = await req(e, 'PUT', t.id, { body: { seq: 1, sealed: SEALED }, write: deriveKeys(Buffer.from(t.key)).write });
   }
   assert.equal(last.status, 429);
@@ -102,6 +128,15 @@ test('limits: new setups per address and hour, reads through the rate limiting b
   assert.equal((await req(limited, 'GET', ID)).status, 404);
   assert.equal((await req(limited, 'GET', ID)).status, 404);
   assert.equal((await req(limited, 'GET', ID)).status, 429);
+  // Without the binding the same limit counts in the database.
+  const plain = env(fakeD1(), { IP_SALT: 'test-salt' });
+  let st = 0;
+  for (let i = 0; i <= LIMITS.getPerMinute; i++) st = (await req(plain, 'GET', ID, { ip: '192.0.2.77' })).status;
+  assert.equal(st, 429);
+  assert.equal((await req(plain, 'GET', ID, { ip: '192.0.2.78' })).status, 404);
+  // The counters hold no plain or plainly hashed address.
+  const keys = plain.DB.db.prepare('SELECT k FROM counts').all().map((r) => r.k).join(' ');
+  assert.ok(!keys.includes('192.0.2.77'));
 });
 
 test('paused: no reads or writes', async () => {

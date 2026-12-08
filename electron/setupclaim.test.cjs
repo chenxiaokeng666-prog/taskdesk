@@ -26,10 +26,10 @@ test('open refuses another key, a changed byte and a state of another id', async
   await assert.rejects(c.open('x', ka), /unreadable/);
 });
 
-test('tokens: made fresh, found in links and user data, refused when cut', () => {
-  const t = c.makeToken();
+test('tokens: made fresh, found in links and user data, refused when cut', async () => {
+  const t = await c.makeToken();
   assert.match(t, /^tdc1_[\w-]{22}_[\w-]{43}$/);
-  assert.notEqual(c.makeToken(), t);
+  assert.notEqual(await c.makeToken(), t);
   for (const text of [t, ` ${t}\n`, c.watchUrl(t), c.setupLink(t), `TASKDESK_CLAIM=${t}`, c.userData(t), c.userData(t, 'bash')]) assert.equal(c.parseToken(text).token, t);
   assert.throws(() => c.parseToken(t.slice(0, -1)), /not a setup token/);
   assert.throws(() => c.parseToken('https://taskdesk.dev/setup/'), /not a setup token/);
@@ -37,8 +37,8 @@ test('tokens: made fresh, found in links and user data, refused when cut', () =>
   assert.equal(c.looksLikeSetup('taskdesk://join?x'), false);
 });
 
-test('user data: cloud-config writes the env file, bash pipes the installer, both name the watch page', () => {
-  const t = c.makeToken();
+test('user data: cloud-config writes the env file, bash pipes the installer, both name the watch page', async () => {
+  const t = await c.makeToken();
   const cloud = c.userData(t);
   assert.match(cloud, /^#cloud-config\n/);
   assert.match(cloud, new RegExp(`      TASKDESK_CLAIM=${t}\n`));
@@ -112,4 +112,71 @@ test('STUN: a binding request, and the mapped address of the answer', () => {
   other[0] = 9;
   assert.equal(c.stunParse(ans, other), null);
   assert.equal(c.stunParse(ans.slice(0, 10), tx), null);
+});
+
+test('the id comes from the key: a token with another id is refused', async () => {
+  const t = c.parseToken(await c.makeToken());
+  const keys = await c.deriveKeys(t.key, t.id);
+  assert.equal(await c.idOf(keys.write), t.id);
+  await assert.rejects(c.deriveKeys(t.key, 'A'.repeat(22)), /damaged/);
+  // The same random bytes always give the same token.
+  const fixed = () => new Uint8Array(32).fill(7);
+  assert.equal(await c.makeToken(fixed), await c.makeToken(fixed));
+});
+
+test('joinHost: only the https control host of a join code', () => {
+  assert.equal(c.joinHost('taskdesk://join?control=https%3A%2F%2FH.Example.com&target=t&key=k'), 'h.example.com');
+  assert.equal(c.joinHost('taskdesk://join?control=http%3A%2F%2Fh.example.com&key=k'), '');
+  assert.equal(c.joinHost('taskdesk://join?key=k'), '');
+  assert.equal(c.joinHost('https://h.example.com'), '');
+  assert.equal(c.joinHost(null), '');
+});
+
+test('relayOk: https, or http only on this computer', () => {
+  assert.equal(c.relayOk('https://relay.example.com/v1'), true);
+  assert.equal(c.relayOk('http://127.0.0.1:8787/v1'), true);
+  assert.equal(c.relayOk('http://localhost:8787'), true);
+  assert.equal(c.relayOk('http://relay.example.com/v1'), false);
+  assert.equal(c.relayOk('javascript:alert(1)'), false);
+  assert.equal(c.relayOk(''), false);
+});
+
+test('tracker: seq must grow, host and address are pinned, a 404 after a report ends it', () => {
+  const now = 1_800_000_000_000;
+  const code = (host) => `taskdesk://join?control=https%3A%2F%2F${host}&target=t&key=k`;
+  const s = (seq, extra = {}) => ({ v: 1, id: 'x', seq, steps: [], server: { meshHost: 'h.example.com', ip: '192.0.2.10' }, ...extra });
+  const tr = c.createTracker();
+  assert.equal(tr.gone(), false, 'a 404 before any report is "not yet"');
+  assert.equal(tr.report(s(2)), true);
+  assert.equal(tr.report(s(2)), false, 'the same seq again');
+  assert.equal(tr.report(s(1)), false, 'an older report');
+  assert.deepEqual(tr.pin, { meshHost: 'h.example.com', ip: '192.0.2.10' });
+  assert.equal(tr.report(s(3, { join: { code: code('h.example.com'), until: now + 60_000 } })), true);
+  const v = tr.view({ now });
+  assert.equal(v.phase, 'ready');
+  assert.equal(v.join.host, 'h.example.com');
+  // A join code for another control host never shows.
+  assert.equal(tr.report(s(4, { join: { code: code('evil.example.com'), until: now + 60_000 } })), true);
+  assert.equal(tr.view({ now }).join, null);
+  // Another server host: the setup ends as tampered, later reports are refused.
+  assert.equal(tr.report(s(5, { server: { meshHost: 'evil.example.com', ip: '192.0.2.10' } })), false);
+  assert.equal(tr.ended, 'tampered');
+  assert.equal(tr.view({ now }).phase, 'tampered');
+  assert.equal(tr.report(s(6)), false);
+
+  const t2 = c.createTracker();
+  t2.report(s(1));
+  assert.equal(t2.gone(), true);
+  assert.equal(t2.ended, 'gone');
+  assert.equal(t2.view({ now }).phase, 'gone');
+  assert.equal(t2.report(s(2, { join: { code: code('h.example.com'), until: now + 60_000 } })), false, 'never a code after a 404');
+
+  const t3 = c.createTracker();
+  t3.report(s(1, { joined: true }));
+  assert.equal(t3.ended, 'joined');
+  assert.equal(t3.view({ now }).phase, 'joined');
+  const t4 = c.createTracker();
+  t4.report(s(1, { noReport: 'old release' }));
+  assert.equal(t4.ended, 'noreport');
+  assert.equal(t4.view({ now }).phase, 'noreport');
 });

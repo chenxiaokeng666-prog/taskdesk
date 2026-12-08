@@ -3,9 +3,11 @@
 // file to /setup/setupclaim.js; in a browser it is window.TaskdeskSetup). No Electron, no Node-only modules: crypto is
 // WebCrypto (globalThis.crypto), which Node 22, Electron and every browser have.
 //
-// The claim token `tdc1_<id>_<key>` is made on the person's side (this module's makeToken: the website's deploy page or
-// the desktop app) and goes into the server's user data as TASKDESK_CLAIM. id = 16 random bytes, key = 32 random bytes,
-// both base64url (fixed lengths 22 and 43, so the `_` that base64url may hold never makes the split ambiguous).
+// The claim token `tdc1_<id>_<key>` is made on the person's side (this module's makeToken: the website's /setup page or
+// the desktop app) and goes into the server's user data as TASKDESK_CLAIM. key = 32 random bytes; id = the first 16
+// bytes of SHA-256(write) (below), so the relay can check on the very first PUT that the writer knows the key and nobody
+// can take an id before the server. Both base64url (fixed lengths 22 and 43, so the `_` base64url may hold never makes
+// the split ambiguous).
 // The server (scripts/server/setup-report.mjs) seals its setup state and PUTs it to the setup relay (setup-relay/) under
 // the id; the person's side GETs and opens it. The relay never sees the key:
 //   aesKey = HKDF-SHA256(ikm = key, salt = "taskdesk-setup/v1", info = "seal"), 32 bytes
@@ -51,9 +53,16 @@
     return out;
   }
 
-  /** A fresh claim token. `random(n)` gives n random bytes (tests pass their own). */
-  function makeToken(random = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n))) {
-    return `${PREFIX}_${b64url(random(16))}_${b64url(random(32))}`;
+  /** The token's id from its write secret: base64url of the first 16 bytes of SHA-256(write). The relay checks it too. */
+  async function idOf(write) {
+    return b64url(new Uint8Array(await subtle().digest('SHA-256', utf8(write))).slice(0, 16));
+  }
+
+  /** A fresh claim token (async: the id comes from the key). `random(n)` gives n random bytes (tests pass their own). */
+  async function makeToken(random = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n))) {
+    const key = random(32);
+    const { write } = await deriveKeys(key);
+    return `${PREFIX}_${await idOf(write)}_${b64url(key)}`;
   }
 
   /**
@@ -69,14 +78,18 @@
     return { token: m[0], id: m[1], key };
   }
 
-  /** The AES key and the write secret from the token's key (see the top of this file). */
-  async function deriveKeys(key) {
+  /**
+   * The AES key and the write secret from the token's key (see the top of this file). With `id` it also checks that the
+   * id belongs to the key (a token whose id was changed by hand is refused).
+   */
+  async function deriveKeys(key, id) {
     const s = subtle();
     const ikm = await s.importKey('raw', key, 'HKDF', false, ['deriveBits']);
     const bits = (info) => s.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: utf8(AAD), info: utf8(info) }, ikm, 256);
     const aesRaw = new Uint8Array(await bits('seal'));
     const write = b64url(new Uint8Array(await bits('write')));
     const aes = await s.importKey('raw', aesRaw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    if (id !== undefined && (await idOf(write)) !== id) throw new Error('The setup token is damaged. Copy it again.');
     return { aes, write };
   }
 
@@ -107,6 +120,80 @@
     const state = JSON.parse(new TextDecoder().decode(plain));
     if (!state || state.v !== 1 || (id && state.id !== id)) throw new Error('The server’s report belongs to another setup token.');
     return state;
+  }
+
+  /** The host of a join code's control server (taskdesk://join?control=https://<host>&…), '' when it has none. */
+  function joinHost(code) {
+    const m = /^taskdesk:\/\/join\?(.*)$/i.exec(String(code || '').trim());
+    if (!m) return '';
+    try {
+      const u = new URL(new URLSearchParams(m[1]).get('control') || '');
+      return u.protocol === 'https:' ? u.host.toLowerCase() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * Follows one setup's reports, for the desktop app's watcher and the website's page alike. Anyone with the token can
+   * write a report (the server, but also whoever read the user data), so it trusts as little as it can:
+   * - seq must grow: an older report sent again is ignored;
+   * - the server's network host and IP are pinned from the report that first names them; a later report that names
+   *   another one ends the watch ('tampered');
+   * - a join code counts only when its control host is the pinned network host (viewOf);
+   * - a 404 after any report means the setup is over (the server deleted it after the join, or it expired): 'gone',
+   *   and nothing that comes after it is shown or joined;
+   * - joined and expired end it too.
+   * `ended` is then set and every later report is ignored; the caller stops polling and forgets the token.
+   */
+  function createTracker() {
+    let state = null;
+    let seq = -Infinity;
+    let seen = false;
+    let ended = '';
+    const pin = { meshHost: '', ip: '' };
+    return {
+      get state() {
+        return state;
+      },
+      get pin() {
+        return { ...pin };
+      },
+      get ended() {
+        return ended;
+      },
+      /** A report the relay gave, already opened. False when it is refused (not newer, or another server). */
+      report(next) {
+        if (ended || !next || typeof next !== 'object') return false;
+        const n = Number(next.seq);
+        if (!Number.isFinite(n) || n <= seq) return false;
+        const srv = next.server || {};
+        for (const k of ['meshHost', 'ip']) {
+          const v = String(srv[k] || '').toLowerCase();
+          if (!v) continue;
+          if (!pin[k]) pin[k] = v;
+          else if (pin[k] !== v) {
+            ended = 'tampered';
+            return false;
+          }
+        }
+        seq = n;
+        seen = true;
+        state = next;
+        if (next.joined) ended = 'joined';
+        else if (next.expired) ended = 'expired';
+        else if (next.noReport) ended = 'noreport';
+        return true;
+      },
+      /** The relay has no report (404): before the first report that means "not yet", after one the setup is over. */
+      gone() {
+        if (seen && !ended) ended = 'gone';
+        return Boolean(ended);
+      },
+      view(opts = {}) {
+        return viewOf(state, { ...opts, pin, ended });
+      },
+    };
   }
 
   /** The steps the server reports, in order (scripts/server/setup-report.mjs has the same ids). */
@@ -144,7 +231,7 @@
 
   /** Whether the firewall check should run now: the server named its network's host and reached that step. */
   function firewallDue(state, now = Date.now()) {
-    if (!state || !state.server || !state.server.meshHost || state.joined) return false;
+    if (!state || !state.server || !state.server.meshHost || state.joined || state.expired || state.noReport) return false;
     const net = (state.steps || []).find((s) => s.id === 'network');
     if (!net) return false;
     if (net.status === 'done' || net.status === 'failed') return true;
@@ -156,7 +243,15 @@
    * Everything the setup page shows, from the opened state (null while the relay has nothing yet) and the firewall
    * checks ({tcp, udp}: 'ok' | 'fail' | 'checking' | undefined).
    */
-  function viewOf(state, { checks = {}, now = Date.now(), error = '' } = {}) {
+  function viewOf(state, { checks = {}, now = Date.now(), error = '', pin = null, ended = '' } = {}) {
+    if (ended === 'tampered' || (ended === 'gone' && state && !state.joined && !state.expired)) {
+      const title = ended === 'tampered' ? 'This setup report changed its server' : 'The server deleted its setup report';
+      const body =
+        ended === 'tampered'
+          ? 'A newer report names another server than the first one did, so Taskdesk stopped watching it. Someone else may have your setup token (it is in the user data). Join only with a code you make on your server: sudo taskdesk-join'
+          : 'It does that once the first device joined, or when the token ran out. Make a join code on the server with: sudo taskdesk-join';
+      return { phase: ended, title, body, steps: [], server: { ip: (pin && pin.ip) || '', meshHost: (pin && pin.meshHost) || '', provider: 'other', providerName: PROVIDERS.other.name }, log: [], join: null, checks: { due: false }, fix: null, at: 0, error: '' };
+    }
     if (!state) {
       return { phase: 'waiting', title: 'Waiting for your server', body: 'Your server reports here once it has started and downloaded the installer, usually a minute or two after you created it. (Once your first device joined, the server deletes its report, and this stays empty.)', steps: STEPS.map((s) => ({ ...s, status: 'pending', text: '' })), server: { ip: '', meshHost: '', provider: 'other', providerName: PROVIDERS.other.name }, log: [], join: null, checks: { due: false }, fix: null, at: 0, error };
     }
@@ -166,15 +261,20 @@
       return { id: s.id, label: s.label, status: ['pending', 'running', 'done', 'failed'].includes(r.status) ? r.status : 'pending', text: typeof r.text === 'string' ? r.text : '' };
     });
     const failed = steps.find((s) => s.status === 'failed');
-    const server = state.server || {};
+    const server = { ...(state.server || {}) };
+    if (pin && pin.meshHost) server.meshHost = pin.meshHost;
+    if (pin && pin.ip) server.ip = pin.ip;
     const provider = providerOf(server.provider);
-    const join = state.join && typeof state.join.code === 'string' && /^taskdesk:\/\/join\?/.test(state.join.code) ? { code: state.join.code, until: Number(state.join.until) || 0 } : null;
+    // A join code only for the server this setup named: its control host must be the (pinned) network host.
+    const host = String(server.meshHost || '').toLowerCase();
+    const join = state.join && typeof state.join.code === 'string' && host && joinHost(state.join.code) === host ? { code: state.join.code, until: Number(state.join.until) || 0, host } : null;
     const fwBad = checks.tcp === 'fail' || checks.udp === 'fail';
     const fix = fwBad ? { provider: server.provider || 'other', name: provider.name, text: provider.fix, ports: PORTS } : null;
     let phase = 'running';
     let title = 'Setting up your server';
     let body = state.current || '';
-    if (state.expired) (phase = 'expired'), (title = 'This setup token has expired'), (body = 'It lives 48 hours. Make a join code on the server with: sudo taskdesk-join');
+    if (state.noReport) (phase = 'noreport'), (title = 'This release cannot report its setup'), (body = String(state.noReport));
+    else if (state.expired) (phase = 'expired'), (title = 'This setup token has expired'), (body = 'It lives 48 hours. Make a join code on the server with: sudo taskdesk-join');
     else if (state.joined) (phase = 'joined'), (title = 'Your device joined the server'), (body = 'The setup is finished. This token no longer works.');
     else if (failed) (phase = 'failed'), (title = `The setup stopped: ${failed.label}`), (body = failed.text || state.current || '');
     else if (join && join.until > now) (phase = 'ready'), (title = 'Your server is ready'), (body = 'Join it with the code below. It works once, for one device.');
@@ -220,6 +320,9 @@
   /** The desktop app's link for a token. */
   const setupLink = (token) => `taskdesk://setup?c=${token}`;
   const looksLikeSetup = (text) => /^\s*taskdesk:\/\/setup\?/i.test(String(text || ''));
+
+  /** A relay address this side may ask: https, or plain http only on this computer (tests and a local relay). */
+  const relayOk = (url) => /^https:\/\/[^/\s]+(\/\S*)?$/i.test(String(url || '')) || /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/\S*)?$/i.test(String(url || ''));
 
   /** The relay's address for a token's state. */
   const stateUrl = (relay, id) => `${String(relay || RELAY).replace(/\/+$/, '')}/s/${id}`;
@@ -272,6 +375,7 @@
     b64url,
     unb64url,
     makeToken,
+    idOf,
     parseToken,
     deriveKeys,
     seal,
@@ -279,11 +383,14 @@
     providerOf,
     firewallDue,
     viewOf,
+    joinHost,
+    createTracker,
     userData,
     watchUrl,
     setupLink,
     looksLikeSetup,
     stateUrl,
+    relayOk,
     stunRequest,
     stunParse,
   };

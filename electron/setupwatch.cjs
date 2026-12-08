@@ -1,7 +1,9 @@
 // The desktop app watches a new server set itself up (docs/deploy.md, "Without SSH"): every 3 s it reads the server's
 // sealed report from the setup relay and opens it (setupclaim.cjs), checks from outside that the server's Taskdesk
 // network is reachable (443/tcp: Headscale's /health over https; 3478/udp: a STUN binding request), and hands the join
-// code over once it is there. No Electron here: main.cjs shows the views (setuppage.cjs). Tested in setupwatch.test.cjs.
+// code over once it is there. The rules of what it believes are setupclaim.cjs createTracker (seq grows, the server's
+// host and IP are pinned from the first report, a 404 after a report ends it). No Electron here: main.cjs shows the
+// views (setuppage.cjs). Tested in setupwatch.test.cjs.
 const dgram = require('node:dgram');
 const crypto = require('node:crypto');
 const claim = require('./setupclaim.cjs');
@@ -46,61 +48,73 @@ function stunCheck(host, { port = 3478, timeoutMs = 2500, tries = 3, dgramImpl =
 }
 
 /**
- * A watcher for one token. onView(view) after every poll; onJoin(code) once per new join code. `deps` lets the tests
- * run it without a network.
+ * A watcher for one token. onView(view) after every poll; onJoin(code, view) once per new join code (only a code for
+ * the pinned server, never after the setup ended); onEnd(ended, view) once when it ends ('joined', 'expired', 'gone'
+ * after a 404 that follows a report, 'tampered' when a report names another server): the watcher then stops by
+ * itself and the caller forgets the token. `relay` must be https (plain http only on this computer). `deps` lets the
+ * tests run it without a network.
  */
-function createWatcher({ token, relay = process.env.TASKDESK_SETUP_RELAY || claim.RELAY, onView = () => {}, onJoin = () => {}, intervalMs = 3000, firewallEveryMs = 15_000, deps = {} }) {
+function createWatcher({ token, relay = process.env.TASKDESK_SETUP_RELAY || claim.RELAY, onView = () => {}, onJoin = () => {}, onEnd = () => {}, intervalMs = 3000, firewallEveryMs = 15_000, deps = {} }) {
   const fetchImpl = deps.fetch || fetch;
   const now = deps.now || Date.now;
   const health = deps.health || ((h) => healthCheck(h, { fetchImpl }));
   const stun = deps.stun || ((h) => stunCheck(h));
   const t = claim.parseToken(token);
+  const tracker = claim.createTracker();
+  const badRelay = !claim.relayOk(relay);
   let keys = null;
-  let state = null;
   let checks = {};
   let lastFw = 0;
   let fwRunning = false;
   let lastCode = '';
   let timer = null;
   let stopped = false;
-  let error = '';
+  let error = badRelay ? 'TASKDESK_SETUP_RELAY must be an https address (plain http only on this computer).' : '';
 
   async function firewall() {
-    if (fwRunning || !claim.firewallDue(state, now()) || now() - lastFw < firewallEveryMs) return;
+    const st = tracker.state;
+    if (fwRunning || tracker.ended || !claim.firewallDue(st, now()) || now() - lastFw < firewallEveryMs) return;
     if (checks.tcp === 'ok' && checks.udp === 'ok') return;
+    // Only the host this setup named first (a later report cannot point the checks somewhere else).
+    const host = tracker.pin.meshHost;
+    if (!host || String(st.server.meshHost || '').toLowerCase() !== host) return;
     fwRunning = true;
     lastFw = now();
     if (!checks.tcp) checks = { tcp: 'checking', udp: 'checking' };
-    const host = state.server.meshHost;
     const [tcp, udp] = await Promise.all([health(host), stun(host)]);
     checks = { tcp: tcp ? 'ok' : 'fail', udp: udp ? 'ok' : 'fail' };
     fwRunning = false;
     if (!stopped) onView(view());
   }
 
-  const view = () => claim.viewOf(state, { checks, now: now(), error });
+  const view = () => tracker.view({ checks, now: now(), error });
 
   async function poll() {
     if (stopped) return;
+    if (badRelay) return void onView(view());
     try {
-      keys ??= await claim.deriveKeys(t.key);
+      keys ??= await claim.deriveKeys(t.key, t.id);
       const r = await fetchImpl(claim.stateUrl(relay, t.id), { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
       if (r.status === 404) {
         error = '';
-        // Nothing yet, or deleted after the join: keep what we showed last.
+        tracker.gone(); // nothing yet, or (after a report) deleted after the join: the end
       } else if (r.ok) {
         const j = await r.json();
-        state = await claim.open(j.sealed, keys, t.id);
+        tracker.report(await claim.open(j.sealed, keys, t.id));
         error = '';
       } else {
         error = `The setup relay answered ${r.status}. Trying again.`;
       }
     } catch (e) {
-      error = /open|belongs/.test(String(e?.message)) ? e.message : 'The setup relay cannot be reached from this computer right now. Trying again.';
+      error = /open|belongs|damaged/.test(String(e?.message)) ? e.message : 'The setup relay cannot be reached from this computer right now. Trying again.';
     }
     if (stopped) return;
     const v = view();
     onView(v);
+    if (tracker.ended) {
+      stopped = true;
+      return void onEnd(tracker.ended, v);
+    }
     if (v.phase === 'ready' && v.join.code !== lastCode) {
       lastCode = v.join.code;
       onJoin(v.join.code, v);
@@ -120,6 +134,9 @@ function createWatcher({ token, relay = process.env.TASKDESK_SETUP_RELAY || clai
       clearTimeout(timer);
     },
     view,
+    get ended() {
+      return tracker.ended;
+    },
   };
 }
 
