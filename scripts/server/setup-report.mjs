@@ -72,6 +72,8 @@ export function guessProvider({ vendor = '', product = '', bios = '', asset = ''
   if (/vultr/.test(v)) return 'vultr';
   if (/scaleway/.test(v)) return 'scaleway';
   if (/linode|akamai/.test(v)) return 'linode';
+  if (/upcloud/.test(v)) return 'upcloud';
+  if (/ionos|1&1|profitbricks/.test(v)) return 'ionos';
   if (/\bovh/.test(v) || /\.(ovh\.net|vps\.ovh\.(net|ca|us))$/.test(h)) return 'ovh';
   if (/contabo/.test(v) || /contaboserver\.net$/.test(h) || /^vmi\d+\b/.test(h)) return 'contabo';
   if (/hostinger|hstgr/.test(v) || /hstgr\.cloud$/.test(h) || /^srv\d{5,}\b/.test(h)) return 'hostinger';

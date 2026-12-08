@@ -51,6 +51,8 @@ test('provider from DMI and host name', () => {
   assert.equal(guessProvider({ vendor: 'Microsoft Corporation', product: 'Virtual Machine' }), 'azure');
   assert.equal(guessProvider({ vendor: 'QEMU', product: 'Standard PC', hostname: 'srv123456.hstgr.cloud' }), 'hostinger');
   assert.equal(guessProvider({ vendor: 'QEMU', hostname: 'vmi1234567.contaboserver.net' }), 'contabo');
+  assert.equal(guessProvider({ vendor: 'UpCloud', product: 'Cloud Server' }), 'upcloud');
+  assert.equal(guessProvider({ vendor: 'IONOS', product: 'Cloud Server' }), 'ionos');
   assert.equal(guessProvider({ vendor: 'QEMU', hostname: 'box' }), 'other');
 });
 
