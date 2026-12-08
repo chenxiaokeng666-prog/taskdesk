@@ -58,6 +58,55 @@ phone). Someone else joins as their own person:
 
 Watching the install: the same SSH, `tail -f /var/log/taskdesk-bootstrap.log`.
 
+## Without SSH
+
+You can also skip SSH completely: watch the install live and join from a page on your side.
+
+1. Make a setup token: the desktop app's start page › **Set up a new server** › Make a setup token (also File › Set
+   Up a New Server…), or the generator on [taskdesk.dev/deploy.html](https://taskdesk.dev/deploy.html). Both make it
+   on your device and print the user data with the token inside:
+
+   ```yaml
+   #cloud-config
+   write_files:
+     - path: /root/.taskdesk-bootstrap.env
+       permissions: '0600'
+       content: |
+         TASKDESK_NETWORK=mesh
+         TASKDESK_CLAIM=tdc1_…
+   runcmd:
+     - [bash, -c, 'set -a; . /root/.taskdesk-bootstrap.env; set +a; curl -fsSL https://taskdesk.dev/install.sh | bash; rm -f /root/.taskdesk-bootstrap.env']
+   ```
+
+   Where only a shell script fits: `curl -fsSL https://taskdesk.dev/install.sh | TASKDESK_NETWORK=mesh TASKDESK_CLAIM=tdc1_… bash`
+   (under `#!/bin/bash`).
+2. Create the machine with it (step 1 above). The page shows each step as the server reports it, checks from your
+   device that 443/tcp and 3478/udp reach the server, and when they do not, says what to open in your provider's
+   firewall (Hostinger, AWS, Google Cloud, Azure, Hetzner, Contabo, OVHcloud, Scaleway, Vultr, DigitalOcean, Akamai).
+3. At the end the join code appears there. The desktop app joins by itself; the website's page
+   (`https://taskdesk.dev/setup/#tdc1_…`, the token only after `#`) shows it as text, a QR code for the phone app and an
+   "Open in the desktop app" link. Until your first device joined, the server puts a fresh code there before the last
+   one runs out (`taskdesk-claim.timer`, every 2 minutes).
+
+How it works and what it keeps:
+
+- The token is `tdc1_<id>_<key>`: 16 and 32 random bytes, base64url, made on your device. The server keeps it
+  root-only in `/etc/taskdesk/claim` and never logs it.
+- The server seals its progress with a key derived from the token (HKDF-SHA256, AES-256-GCM;
+  [electron/setupclaim.cjs](../electron/setupclaim.cjs) is the format) and puts it on the Taskdesk team's setup relay
+  ([setup-relay/](../setup-relay/README.md), `https://linedesk.ai/api/taskdesk-setup/v1`); your page reads and opens it.
+  The relay sees only the token's id and the sealed blob, keeps the newest one only, and deletes it after 48 hours.
+  What is in it: the steps, the server's public address and network name, a guess of its provider, the log's last lines
+  when a step fails (keys and codes removed), and the join code.
+- Once a device of yours joined, the server deletes the report from the relay and removes the claim; a used token never
+  gives another code. After 48 hours a token runs out without a join (then `ssh` in and `sudo taskdesk-join`).
+- The user data stays readable on the machine (`/var/lib/cloud`, the provider's metadata service) until then; on a new
+  machine only root runs anything, and the token is useless after the join.
+- `TASKDESK_SETUP_RELAY=https://…` (in the user data's env lines) uses a relay of your own; `off` sends nothing.
+- It works on a new server with the Taskdesk network only, not with Tailscale or for a machine image.
+- No certificate (the usual sign of a closed 443/tcp): the install says so in its log and on the page, and Headscale
+  keeps trying; open the ports and it goes on.
+
 ## A server you already have
 
 On a fresh Ubuntu 24.04 machine, over SSH:
