@@ -1,6 +1,7 @@
 // Start a task like a new session in Claude Code desktop: a big composer in the middle, folder and model in its bar.
 import { modKey } from './keys.ts';
-import { useAttachments } from './Attach.tsx';
+import { RefChips, useAttachments } from './Attach.tsx';
+import { dropRef, goneRefs, insertRef, plainRefs } from './imagerefs.ts';
 import { type ReactElement, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type GitInfo, type Task, type VoiceMeta } from './api.ts';
 import { createModelFields, resolveSessionModel } from './defaultModel.ts';
@@ -178,7 +179,7 @@ export function NewSession({ onCancel, onStart, error: startError, developer = t
   const [picked, setPicked] = useState<Pick | null>(null);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [info, setInfo] = useState<(GitInfo & { exists: boolean; instructions?: boolean }) | null>(null);
-  const [picker, setPicker] = useState<'folder' | 'model' | 'place' | 'folder-card' | 'place-card' | 'repeat' | null>(() => (repeatNext ? ((repeatNext = false), 'repeat') : null));
+  const [picker, setPicker] = useState<'folder' | 'model' | 'place' | 'repeat' | null>(() => (repeatNext ? ((repeatNext = false), 'repeat') : null));
   // Repeat (web/repeat.ts): the task starts now and runs again on this schedule (a job the service adds, server/addjob.ts).
   const [repeat, setRepeat] = useState<Repeat>(REPEAT_OFF);
   const tr = useT();
@@ -232,7 +233,35 @@ export function NewSession({ onCancel, onStart, error: startError, developer = t
     textRef.current?.focus();
   };
 
-  const files = useAttachments();
+  // An image added puts "[image #n]" in at the cursor (or at the end), a removed one takes it out, as in the reply box.
+  const prevPrompt = useRef(prompt);
+  const files = useAttachments({
+    onImage: (n) => {
+      const ta = textRef.current;
+      const at = ta && document.activeElement === ta ? ta.selectionStart : null;
+      let caret = -1;
+      setPrompt((cur) => {
+        const r = insertRef(cur, at ?? cur.length, n);
+        caret = r.caret;
+        return r.text;
+      });
+      requestAnimationFrame(() => {
+        const el = textRef.current;
+        if (el && caret >= 0 && document.activeElement === el) el.setSelectionRange(caret, caret);
+      });
+    },
+    onImageRemoved: (n) => {
+      // The labels after it move down by one: no deletion by hand, so the baseline moves with them.
+      prevPrompt.current = dropRef(prevPrompt.current, n);
+      setPrompt((cur) => dropRef(cur, n));
+    },
+  });
+  // A label deleted from the text (select and delete, cut) takes its image out too, like its X does.
+  useEffect(() => {
+    const gone = goneRefs(prevPrompt.current, prompt);
+    prevPrompt.current = prompt;
+    if (gone.length) files.removeImages(gone);
+  }, [prompt]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Instant: the task shows and opens at once; uploads still running and the create call go on in the background.
   // A voice message as the task: the task starts at once, Taskdesk writes the words down afterwards.
@@ -260,7 +289,7 @@ export function NewSession({ onCancel, onStart, error: startError, developer = t
 
   const submit = (rec?: Recording) => {
     if (!rec && voice.recording) return void voice.stop().then((r) => r && submit(r));
-    const text = prompt.trim();
+    const text = plainRefs(prompt).trim();
     if (privateOn && canPrivate()) {
       if (!text) return;
       // Files are uploaded to the server; a private task must not take that way.
@@ -328,15 +357,6 @@ export function NewSession({ onCancel, onStart, error: startError, developer = t
     onStart({ task, text, ...(project ? { project } : {}), create: async () => api.create({ ...body, prompt: await compose(text) }) });
   };
 
-  // The start card: Automatic, the picked folder, then the recent ones (five rows at most).
-  const recent = useMemo(() => {
-    const list = [AUTO_FOLDER, ...(cwd !== AUTO_FOLDER ? [cwd] : []), ...folders.filter((f) => f.recent).map((f) => f.path)];
-    return [...new Set(list)].slice(0, 5);
-  }, [folders, cwd]);
-  const pickFolder = (p: string) => {
-    setCwd(p);
-    closePicker();
-  };
   const togglePrivate = () => {
     setPrivateOn((v) => !v);
     setIncognitoOn(false);
@@ -474,43 +494,8 @@ export function NewSession({ onCancel, onStart, error: startError, developer = t
             </div>
           )}
           {!incognito && developer && (
-            <div className="ns-chips" role="group" aria-label="Folder and environment">
-              {recent.map((p) => (
-                <button key={p} type="button" className="ns-chip" aria-pressed={cwd === p} onClick={() => pickFolder(p)} data-tip={p === AUTO_FOLDER ? AUTO_HINT : tildify(p)}>
-                  <I.folder />
-                  <span>{p === AUTO_FOLDER ? 'Automatic' : folderName(p)}</span>
-                </button>
-              ))}
-              <span className="ns-pop">
-                <button type="button" className="ns-chip ns-quiet" onClick={() => setPicker(picker === 'folder-card' ? null : 'folder-card')} data-tip="Another folder · ⌘O">
-                  <I.search />
-                  <span>Other folder…</span>
-                </button>
-                {picker === 'folder-card' && <FolderPicker folders={folders} current={cwd} onClose={closePicker} onPick={pickFolder} />}
-              </span>
+            <div className="ns-chips" role="group" aria-label="Repeat">
               {repeatChip}
-              {!privateOn && places && places.length > 1 && (
-                <span className="ns-pop">
-                  <button type="button" className="ns-chip ns-quiet" onClick={() => setPicker(picker === 'place-card' ? null : 'place-card')} data-tip="Where the agent runs · ⇧⌘P">
-                    <I.server />
-                    <span>
-                      Runs on <b>{placeName(places, placeId)}</b>
-                    </span>
-                    <span className="caret" />
-                  </button>
-                  {picker === 'place-card' && (
-                    <PlacePicker
-                      places={places}
-                      current={placeId}
-                      onClose={closePicker}
-                      onPick={(id) => {
-                        setPlace(id);
-                        closePicker();
-                      }}
-                    />
-                  )}
-                </span>
-              )}
             </div>
           )}
           <div className="new-inner ns-bottom">
@@ -546,6 +531,19 @@ export function NewSession({ onCancel, onStart, error: startError, developer = t
                     e.preventDefault();
                     void submit();
                   }
+                }}
+              />
+              <RefChips
+                target={textRef}
+                text={prompt}
+                images={files.previews}
+                picks={files.pickNames}
+                onMove={(text, caret) => {
+                  setPrompt(text);
+                  requestAnimationFrame(() => {
+                    textRef.current?.focus();
+                    textRef.current?.setSelectionRange(caret, caret);
+                  });
                 }}
               />
               {/* The typed text and the files stay in view while recording: they go with the voice message. */}

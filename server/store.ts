@@ -60,6 +60,8 @@ export type Task = {
    *  tasks (web/Peek.tsx) and push as time-sensitive. `until` ends it by itself (null: until turned off); see
    *  `isPriority` in web/priority.ts. */
   priority?: { at: number; until: number | null } | null;
+  /** Smart order (rank.ts): 1 = most important of the tasks in Needs you, set quietly in the background. */
+  rank?: number | null;
   /** Pinned per person (like Claude desktop's pinned sessions; `pin` action, I on the web): person id ('' in
    *  single-user mode) → when they pinned it. Their sidebar shows it in a Pinned group on top of every list but Archive
    *  (web/pins.ts). */
@@ -67,6 +69,10 @@ export type Task = {
   /** The first, one-for-all pin (before `pins`): read as the owner's pin (`pinnedAt` in web/pins.ts) until the next pin
    *  action moves it into `pins`. Remove after 2027-03-31. */
   pinned?: number | null;
+  /** Unread per person (`seen` action, web/unread.ts): person id ('' in single-user mode) → when they last looked at
+   *  the task, or -1 when they marked it unread. The row shows its title in bold while the task has news (viewAt)
+   *  newer than that. */
+  seen?: Record<string, number> | null;
   /** What the session's last request sent to the model (tokens: system prompt, tools, memory and the messages), as
    *  the API reported it. The panel shows it next to the window; a compaction resets it to the summary's size. */
   contextUsed?: number;
